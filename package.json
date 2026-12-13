@@ -1,0 +1,15 @@
+{
+  "name": "eventrelay",
+  "version": "1.0.0",
+  "description": "A webhook delivery portfolio project. NestJS ingestion, PostgreSQL transactional outbox and durable job state, Kafka-compatible Redpanda notifications, Go worker pool, Redis per-subscription fixed-window throttling.",
+  "main": "receiver.js",
+  "devDependencies": {
+    "prettier": "3.10.2"
+  },
+  "scripts": {
+    "test": "echo \"Error: no test specified\" && exit 1"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC"
+}

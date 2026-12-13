@@ -1,0 +1,59 @@
+services:
+  db:
+    image: postgres:16
+    environment:
+      { POSTGRES_USER: relay, POSTGRES_PASSWORD: relay, POSTGRES_DB: relay }
+    volumes:
+      [
+        "./db/schema.sql:/docker-entrypoint-initdb.d/schema.sql",
+        "pg:/var/lib/postgresql/data",
+      ]
+    healthcheck:
+      {
+        test: ["CMD-SHELL", "pg_isready -U relay"],
+        interval: 3s,
+        timeout: 3s,
+        retries: 20,
+      }
+  kafka:
+    image: redpandadata/redpanda:v24.3.1
+    command:
+      [
+        redpanda,
+        start,
+        --mode,
+        dev-container,
+        --smp,
+        "1",
+        --kafka-addr,
+        "0.0.0.0:9092",
+        --advertise-kafka-addr,
+        "kafka:9092",
+      ]
+  redis:
+    image: redis:7-alpine
+  api:
+    build: ./api
+    ports: ["127.0.0.1:3000:3000"]
+    environment: &env
+      DATABASE_URL: postgres://relay:relay@db:5432/relay?sslmode=disable
+      KAFKA_BROKER: kafka:9092
+      REDIS_ADDR: redis:6379
+      API_KEY: local-demo-key
+      ALLOWED_HOSTS: receiver
+    depends_on:
+      db: { condition: service_healthy }
+      kafka: { condition: service_started }
+  worker:
+    build: ./worker
+    environment: *env
+    depends_on:
+      db: { condition: service_healthy }
+      kafka: { condition: service_started }
+      redis: { condition: service_started }
+  receiver:
+    image: node:22-alpine
+    command: ["node", "/demo/receiver.js"]
+    volumes: ["./receiver.js:/demo/receiver.js:ro"]
+volumes:
+  pg:
