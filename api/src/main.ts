@@ -1,3 +1,4 @@
+import { outboxTraceContext, telemetry } from "./telemetry";
 import "reflect-metadata";
 import {
   Module,
@@ -90,13 +91,17 @@ class API {
           "SELECT id FROM subscriptions WHERE event_type=$1",
           [b.eventType],
         );
+        const traceContext = outboxTraceContext();
         for (const s of subs.rows) {
           const d = randomUUID();
           await c.query(
             "INSERT INTO deliveries(id,event_id,subscription_id) VALUES($1,$2,$3)",
             [d, id, s.id],
           );
-          await c.query("INSERT INTO outbox(delivery_id) VALUES($1)", [d]);
+          await c.query(
+            "INSERT INTO outbox(delivery_id, traceparent, tracestate) VALUES($1,$2,$3)",
+            [d, ...traceContext],
+          );
         }
       } else {
         const old = await c.query(
@@ -132,15 +137,21 @@ class API {
     auth(key);
     uuid(id);
     const r = await db.query(
-      "WITH d AS (UPDATE deliveries SET status='pending',attempts=0,next_at=now(),lease_until=NULL,last_error=NULL WHERE id=$1 AND status='failed' RETURNING id) INSERT INTO outbox(delivery_id) SELECT id FROM d RETURNING delivery_id",
-      [id],
+      "WITH d AS (UPDATE deliveries SET status='pending',attempts=0,next_at=now(),lease_until=NULL,last_error=NULL WHERE id=$1 AND status='failed' RETURNING id) INSERT INTO outbox(delivery_id, traceparent, tracestate) SELECT id,$2,$3 FROM d RETURNING delivery_id",
+      [id, ...outboxTraceContext()],
     );
     if (!r.rowCount) throw new NotFoundException("Failed delivery not found");
     return { id };
   }
 }
 @Module({ controllers: [API] })
-class App {}
+class App {
+  async onApplicationShutdown() {
+    await telemetry
+      ?.shutdown()
+      .catch(() => console.warn("Telemetry flush failed"));
+  }
+}
 async function relay() {
   const kafka = new Kafka({
     brokers: [process.env.KAFKA_BROKER || "kafka:9092"],
@@ -175,6 +186,7 @@ async function relay() {
 }
 async function main() {
   const app = await NestFactory.create(App);
+  if (telemetry) app.enableShutdownHooks(["SIGINT", "SIGTERM"]);
   await app.listen(3000, "0.0.0.0");
   while (true) {
     try {

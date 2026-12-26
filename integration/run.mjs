@@ -25,6 +25,18 @@ for (const service of Object.values(config.services)) {
 const { api, worker } = config.services;
 delete api.ports;
 api.image = "relay-integration-api";
+api.environment.OTEL_ENABLED = "false";
+config.services.traced = {
+  image: api.image,
+  environment: {
+    ...api.environment,
+    OTEL_ENABLED: "true",
+    OTEL_TRACES_SAMPLER_ARG: "1",
+    OTEL_EXPORTER_OTLP_ENDPOINT: "http://localhost:4318",
+    OTEL_EXPORTER_OTLP_TRACES_ENDPOINT: "",
+    OTEL_EXPORTER_OTLP_METRICS_ENDPOINT: "",
+  },
+};
 worker.image = "relay-integration-worker";
 worker.environment.POLL_INTERVAL = "0s";
 config.services.poller = {
@@ -35,7 +47,12 @@ config.services.receiver = {
   image: api.image,
   environment: api.environment,
   command: ["sleep", "infinity"],
-  volumes: [resolve("integration/suite.cjs") + ":/app/suite.cjs:ro"],
+  volumes: [
+    resolve("integration/suite.cjs") + ":/app/suite.cjs:ro",
+    resolve("integration/outbox.cjs") + ":/app/outbox.cjs:ro",
+    resolve("db/migrations/001_outbox_trace_context.sql") +
+      ":/app/migration.sql:ro",
+  ],
 };
 const dir = mkdtempSync(join(tmpdir(), "relay-"));
 const file = join(dir, "compose.json");
@@ -75,6 +92,10 @@ try {
     process.exitCode = 1;
     compose("logs", "--tail", "3", "worker", "poller");
   }
+  // Keep delivery state stable while checking replay and forced rollbacks.
+  compose("stop", "worker", "poller");
+  compose("up", "-d", "--no-deps", "traced");
+  compose("exec", "-T", "receiver", "node", "--test", "outbox.cjs");
 } finally {
   compose("down", "-v", "--remove-orphans");
   unlinkSync(file);

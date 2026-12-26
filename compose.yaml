@@ -1,3 +1,10 @@
+x-app-environment: &env
+  DATABASE_URL: postgres://relay:relay@db:5432/relay?sslmode=disable
+  KAFKA_BROKER: kafka:9092
+  REDIS_ADDR: redis:6379
+  API_KEY: local-demo-key
+  ALLOWED_HOSTS: receiver
+
 services:
   db:
     image: postgres:16
@@ -64,21 +71,25 @@ services:
   redis:
     image: redis:7-alpine
   api:
+    init: true
     build: ./api
     ports: ["127.0.0.1:3000:3000"]
-    environment: &env
-      DATABASE_URL: postgres://relay:relay@db:5432/relay?sslmode=disable
-      KAFKA_BROKER: kafka:9092
-      REDIS_ADDR: redis:6379
-      API_KEY: local-demo-key
-      ALLOWED_HOSTS: receiver
+    environment: &app-telemetry
+      <<: *env
+      OTEL_ENABLED: "${OTEL_ENABLED:-false}"
+      OTEL_EXPORTER_OTLP_ENDPOINT: "${OTEL_EXPORTER_OTLP_ENDPOINT:-http://otel-collector:4318}"
+      OTEL_EXPORTER_OTLP_TRACES_ENDPOINT: "${OTEL_EXPORTER_OTLP_TRACES_ENDPOINT:-}"
+      OTEL_EXPORTER_OTLP_METRICS_ENDPOINT: "${OTEL_EXPORTER_OTLP_METRICS_ENDPOINT:-}"
+      OTEL_TRACES_SAMPLER_ARG: "${OTEL_TRACES_SAMPLER_ARG:-1}"
     depends_on:
       db: { condition: service_healthy }
       kafka: { condition: service_healthy }
       kafka-init: { condition: service_completed_successfully }
   worker:
     build: ./worker
-    environment: *env
+    environment:
+      <<: *app-telemetry
+      OTEL_ENABLED: "${WORKER_OTEL_ENABLED:-${OTEL_ENABLED:-false}}"
     depends_on:
       db: { condition: service_healthy }
       kafka: { condition: service_healthy }
@@ -88,6 +99,58 @@ services:
     image: node:22-alpine
     command: ["node", "/demo/receiver.js"]
     volumes: ["./receiver.js:/demo/receiver.js:ro"]
+  jaeger:
+    profiles: [observability]
+    image: jaegertracing/all-in-one:1.68.0
+    environment:
+      COLLECTOR_OTLP_ENABLED: "true"
+      MEMORY_MAX_TRACES: "10000"
+    ports: ["127.0.0.1:16686:16686"]
+    healthcheck: &http-health
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:14269/"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  otel-collector:
+    profiles: [observability]
+    build: ./observability
+    command: ["--config=/etc/otelcol-contrib/config.yaml"]
+    volumes:
+      - ./observability/collector.yaml:/etc/otelcol-contrib/config.yaml:ro
+    ports:
+      - "127.0.0.1:4317:4317"
+      - "127.0.0.1:4318:4318"
+    depends_on:
+      jaeger: { condition: service_healthy }
+    healthcheck:
+      <<: *http-health
+      test: ["CMD", "/bin/busybox", "wget", "-qO-", "http://127.0.0.1:13133/"]
+
+  prometheus:
+    profiles: [observability]
+    image: prom/prometheus:v3.2.1
+    ports: ["127.0.0.1:9090:9090"]
+    volumes:
+      - ./observability/prometheus.yaml:/etc/prometheus/prometheus.yml:ro
+      - prometheus-data:/prometheus
+    healthcheck:
+      <<: *http-health
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:9090/-/ready"]
+
+  grafana:
+    profiles: [observability]
+    image: grafana/grafana:11.6.1
+    ports: ["127.0.0.1:3002:3000"]
+    volumes:
+      - ./observability/datasources.yaml:/etc/grafana/provisioning/datasources/eventrelay.yaml:ro
+      - grafana-data:/var/lib/grafana
+    healthcheck:
+      <<: *http-health
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:3000/api/health"]
+
 volumes:
+  prometheus-data:
+  grafana-data:
   pg:
   kafka-data:

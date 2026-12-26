@@ -37,6 +37,18 @@ management dashboard.
 
 ## Run
 
+**Existing databases** need the outbox migration before you start the updated
+API, even with telemetry disabled. New PostgreSQL volumes already include the
+columns in `db/schema.sql`. For an existing Compose volume, run
+
+```sh
+docker compose up -d --wait db
+docker compose exec -T db psql -U relay -d relay -v ON_ERROR_STOP=1 < db/migrations/001_outbox_trace_context.sql
+```
+
+The migration can run repeatedly. It adds nullable text columns without
+backfilling old rows. Older API versions can continue writing rows.
+
 Install Docker with Compose v2. `docker compose up --build` starts the
 single-node Apache Kafka 3.9.0 broker in KRaft mode, waits for its health check,
 creates the `deliveries` topic if needed, then starts the API and worker. Kafka
@@ -92,7 +104,138 @@ authentication before exposing it to a network.
 - **Publish event** accepts a matching event type and any valid JSON payload.
   Acceptance confirms ingestion. Check Deliveries for the webhook outcome.
 
+## Local observability
+
+The optional `observability` profile leaves the default startup unchanged.
+Start just the monitoring services from the repository root with Docker Compose v2.
+
+```sh
+docker compose --profile observability up -d --build --wait otel-collector jaeger prometheus grafana
+docker compose --profile observability ps
+```
+
+Omit the four service names to start EventRelay alongside them.
+
+| Service | Local address | Usage |
+| --- | --- | --- |
+| Grafana | [127.0.0.1:3002](http://127.0.0.1:3002) | Sign in with `admin` / `admin` on first use. Open Explore and select Prometheus or Jaeger. |
+| Prometheus | [127.0.0.1:9090](http://127.0.0.1:9090) | Check [targets](http://127.0.0.1:9090/targets) or query `up{job="otel-collector"}` for a value of 1. |
+| Jaeger | [127.0.0.1:16686](http://127.0.0.1:16686) | Search traces by service or trace ID. |
+| Collector OTLP/gRPC | `127.0.0.1:4317` | Plaintext traces and metrics |
+| Collector OTLP/HTTP | `http://127.0.0.1:4318` | POST to `/v1/traces` or `/v1/metrics` |
+
+The Collector forwards traces to Jaeger over OTLP/gRPC. Prometheus scrapes
+received metrics at `otel-collector:8889/metrics` every five seconds on the
+Compose network. Both services have telemetry disabled by default.
+
+Prometheus and Grafana use named volumes. Jaeger keeps up to 10,000 traces
+in memory and clears them on restart. To stop only these services, run
+
+```sh
+docker compose --profile observability stop grafana prometheus otel-collector jaeger
+```
+
+### NestJS API telemetry
+
+Use Node.js 22 and `npm ci` in `api/` for local builds. To enable telemetry
+for the API and start its dependencies and the monitoring services, run
+these commands from the repository root.
+
+```sh
+OTEL_ENABLED=true docker compose --profile observability up -d --build api otel-collector prometheus grafana
+curl http://127.0.0.1:3000/health
+curl -H 'x-api-key: local-demo-key' http://127.0.0.1:3000/deliveries
+curl -i http://127.0.0.1:3000/deliveries
+```
+
+The last call should return 401. Allow about 15 seconds for batching and
+scraping. Search Jaeger for `eventrelay-api` and open the `API.list` trace
+with a PostgreSQL SELECT span. In Prometheus, the Collector is the scrape
+job and `exported_job` identifies the application.
+
+| Variable | Default and meaning |
+| --- | --- |
+| `OTEL_ENABLED` | `false`. Set to `true` to enable telemetry for both services in Compose. |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | OTLP/HTTP base URL. Compose uses `http://otel-collector:4318`, local Node uses `http://127.0.0.1:4318`. |
+| `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` | Optional full URL overriding the base plus `/v1/traces`. |
+| `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` | Optional full URL overriding the base plus `/v1/metrics`. |
+| `OTEL_TRACES_SAMPLER_ARG` | Root trace sampling probability from 0 to 1, default 1. Incoming parent sampling decisions are respected. Metrics are independent of trace sampling. |
+
+Set variables in the shell or root `.env` for Compose. Recreate the API with
+`OTEL_ENABLED=false docker compose up -d --no-deps api` to disable export.
+The API has no Collector startup dependency. Failed exports can lose data.
+SIGINT and SIGTERM trigger a final SDK flush through Nest shutdown hooks.
+
+Use these PromQL queries for request counts by status, p95 duration in seconds,
+and the percentage of responses with 4xx or 5xx status. Rates require multiple
+scrapes and traffic during the window.
+
+```promql
+sum by (http_response_status_code) (http_server_request_duration_seconds_count{exported_job="eventrelay-api"})
+
+histogram_quantile(0.95, sum by (le) (rate(http_server_request_duration_seconds_bucket{exported_job="eventrelay-api"}[5m])))
+
+100 * (sum(rate(http_server_request_duration_seconds_count{exported_job="eventrelay-api",http_response_status_code=~"[45].."}[5m])) or vector(0))
+  / sum(rate(http_server_request_duration_seconds_count{exported_job="eventrelay-api"}[5m]))
+```
+
+The API instruments incoming HTTP, NestJS and PostgreSQL. PostgreSQL spans
+require an active parent, excluding the background outbox polling loop.
+Exported spans omit headers, raw URLs, bodies, SQL, parameter values and
+exception details.
+
+### Go worker telemetry
+
+To enable the worker alone, run the following from the repository root.
+The API and local receiver are included to generate a real delivery.
+
+```sh
+WORKER_OTEL_ENABLED=true docker compose --profile observability up -d --build api worker receiver otel-collector prometheus grafana
+```
+
+Use the subscription and event requests in [Run](#run) with a fresh event ID.
+After about 15 seconds, select `eventrelay-worker` in Jaeger and open
+`delivery.process`. Each attempt starts its own trace. It contains
+`delivery.claim`, a `POST` client span when a webhook is sent, and
+`delivery.update_status`. Both database operations have PostgreSQL client
+spans. Empty claims are excluded from traces and metrics. Kafka messages
+carry no trace context, so the API and worker traces are separate.
+
+The worker uses the same `OTEL_ENABLED`, OTLP/HTTP endpoint variables and
+`OTEL_TRACES_SAMPLER_ARG` as the API. In Compose, `WORKER_OTEL_ENABLED`
+overrides `OTEL_ENABLED` for the worker only. For a native worker, set
+`OTEL_ENABLED=true` and `OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318`.
+Set the sampling ratio to 0 to keep metrics without traces.
+
+The standard client duration histograms use seconds. These PromQL queries
+count HTTP requests by response status and PostgreSQL operations by name.
+
+```promql
+sum by (http_response_status_code) (http_client_request_duration_seconds_count{exported_job="eventrelay-worker"})
+
+sum by (db_operation_name) (db_client_operation_duration_seconds_count{exported_job="eventrelay-worker"})
+```
+
+The worker records operation names and HTTP status codes. It excludes
+webhook URLs, headers, secrets, payloads, SQL, parameters and raw errors.
+Export runs in the background with no Collector startup dependency. Data
+can be lost during outages. On SIGINT or SIGTERM, the worker allows up to
+five seconds for the SDK to flush after its processing goroutines exit.
+
 ## Design
+
+### Outbox trace context
+
+The API stores the active span's W3C `traceparent` and optional `tracestate`
+on every new outbox row in the event transaction. Duplicate events leave
+existing rows unchanged. Manual replay uses the replay request's context
+and inserts a new row in the same SQL statement that resets the delivery.
+Missing context or disabled API telemetry leaves both columns NULL.
+Only the two tracing fields are stored. Baggage, authentication headers and
+other request metadata are excluded. Keep credentials out of vendor trace
+state. The relay continues to publish only the delivery ID.
+
+### Delivery processing
 
 Event, delivery rows and outbox commit atomically. The publisher sends Kafka
 notifications then marks outbox rows published; duplicates are possible. Kafka
@@ -113,7 +256,7 @@ local single-broker setup.
 ## Verification
 
 `cd worker && go mod tidy && go test ./...`;
-`cd api && npm install && npm run build`. These require network access for
+`cd api && npm ci && npm run build`. These require network access for
 dependencies. Integration smoke test: run the curl examples, check delivered
 status, repeat the same event ID and verify no extra delivery; register failing
 receiver, check retrying then failed; restart worker during delivery and verify
@@ -138,6 +281,4 @@ receiver deduplication, Retry-After support, per-attempt audit history,
 retention, outbox cleanup, circuit breakers, monitoring, load tests and CI. This
 local setup uses a single-node Apache Kafka broker; no separate dead-letter
 topic. Database polling limits throughput; benchmark before changing it. Lease
-recovery can repeat an HTTP call. No ordering guarantee. Dependencies are not
-locked yet. Docker integration has not been executed in the generation
-environment.
+recovery can repeat an HTTP call. No ordering guarantee. Run `npm test` from the repository root for the Docker integration suite.

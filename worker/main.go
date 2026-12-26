@@ -12,6 +12,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/redis/go-redis/v9"
 	"github.com/segmentio/kafka-go"
+	"go.opentelemetry.io/otel/trace"
 	"log"
 	"math/rand"
 	"net/http"
@@ -39,10 +40,22 @@ func processDelivery(ctx context.Context, db *pgxpool.Pool, r *redis.Client, del
 	var payload []byte
 	var attempts int
 	var lease time.Time
-	err := db.QueryRow(ctx, `WITH picked AS (SELECT id FROM deliveries WHERE ($1='' OR id::text=$1) AND ((status IN ('pending','retrying') AND next_at<=now()) OR (status='processing' AND lease_until<=now())) ORDER BY next_at LIMIT 1 FOR UPDATE SKIP LOCKED), claimed AS (UPDATE deliveries d SET status='processing',lease_until=now()+interval '60 seconds' FROM picked WHERE d.id=picked.id RETURNING d.*) SELECT c.id,c.event_id,c.subscription_id,s.url,s.secret,e.event_type,e.payload,c.attempts,c.lease_until FROM claimed c JOIN subscriptions s ON s.id=c.subscription_id JOIN events e ON e.id=c.event_id`).Scan(&id, &event, &sub, &url, &secret, &typ, &payload, &attempts, &lease)
+	claimStart := time.Now()
+	err := db.QueryRow(ctx, `WITH picked AS (SELECT id FROM deliveries WHERE ($1='' OR id::text=$1) AND ((status IN ('pending','retrying') AND next_at<=now()) OR (status='processing' AND lease_until<=now())) ORDER BY next_at LIMIT 1 FOR UPDATE SKIP LOCKED), claimed AS (UPDATE deliveries d SET status='processing',lease_until=now()+interval '60 seconds' FROM picked WHERE d.id=picked.id RETURNING d.*) SELECT c.id,c.event_id,c.subscription_id,s.url,s.secret,e.event_type,e.payload,c.attempts,c.lease_until FROM claimed c JOIN subscriptions s ON s.id=c.subscription_id JOIN events e ON e.id=c.event_id`, deliveryID).Scan(&id, &event, &sub, &url, &secret, &typ, &payload, &attempts, &lease)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return true
 	}
+	// Start at the actual query time once we know this was not an empty poll.
+	claimEnd := time.Now()
+	ctx, processing := tracer.Start(ctx, "delivery.process", trace.WithTimestamp(claimStart))
+	defer processing.End()
+	claimCtx, claim := tracer.Start(ctx, "delivery.claim", trace.WithTimestamp(claimStart))
+	recordDB(claimCtx, "UPDATE", claimStart, claimEnd, err != nil)
+	if err != nil {
+		markFailed(claim)
+		markFailed(processing)
+	}
+	claim.End(trace.WithTimestamp(claimEnd))
 	if err != nil {
 		log.Print(err)
 		return false
@@ -63,12 +76,15 @@ func processDelivery(ctx context.Context, db *pgxpool.Pool, r *redis.Client, del
 			req.Header.Set("Idempotency-Key", id)
 			req.Header.Set("X-Event-Timestamp", stamp)
 			req.Header.Set("X-Event-Signature", sign(secret, string(body), stamp))
-			resp, e := client.Do(req)
+			httpCtx, finish := startWebhook(ctx)
+			resp, e := client.Do(req.WithContext(httpCtx))
 			if e != nil {
+				finish(0)
 				reason = e.Error()
 			} else {
 				resp.Body.Close()
 				code := resp.StatusCode
+				finish(code)
 				reason = fmt.Sprintf("HTTP %d", code)
 				if code >= 200 && code < 300 {
 					status = "delivered"
@@ -84,7 +100,18 @@ func processDelivery(ctx context.Context, db *pgxpool.Pool, r *redis.Client, del
 			status = "failed"
 		}
 	}
-	_, err = db.Exec(ctx, `UPDATE deliveries SET status=$2,attempts=$3,last_error=$4,next_at=now()+($5 * interval '1 second'),lease_until=NULL WHERE id=$1 AND lease_until=$6`, id, status, attempts, reason, int(wait.Seconds()), lease)
+	if status != "delivered" {
+		markFailed(processing)
+	}
+	updateCtx, update := tracer.Start(ctx, "delivery.update_status")
+	updateStart := time.Now()
+	_, err = db.Exec(updateCtx, `UPDATE deliveries SET status=$2,attempts=$3,last_error=$4,next_at=now()+($5 * interval '1 second'),lease_until=NULL WHERE id=$1 AND lease_until=$6`, id, status, attempts, reason, int(wait.Seconds()), lease)
+	recordDB(updateCtx, "UPDATE", updateStart, time.Now(), err != nil)
+	if err != nil {
+		markFailed(update)
+		markFailed(processing)
+	}
+	update.End()
 	if err != nil {
 		log.Print(err)
 		return false
@@ -109,8 +136,10 @@ func main() {
 		}
 		pollInterval = parsed
 	}
-	reader := kafka.NewReader(kafka.ReaderConfig{Brokers: []string{os.Getenv("KAFKA_BROKER")}, Topic: "deliveries", GroupID: "relay-workers", CommitInterval: 0})
+	reader := kafka.NewReader(kafka.ReaderConfig{Brokers: []string{os.Getenv("KAFKA_BROKER")}, Topic: "deliveries", GroupID: "relay-workers", SessionTimeout: 10 * time.Second, CommitInterval: 0})
 	defer reader.Close()
+	shutdown := startTelemetry(ctx)
+	defer shutdown()
 	var wg sync.WaitGroup
 	wg.Add(1)
 	go func() {
