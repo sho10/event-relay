@@ -1,4 +1,11 @@
-import { context, propagation } from "@opentelemetry/api";
+import {
+  context,
+  propagation,
+  ROOT_CONTEXT,
+  SpanKind,
+  SpanStatusCode,
+  trace,
+} from "@opentelemetry/api";
 import { OTLPMetricExporter } from "@opentelemetry/exporter-metrics-otlp-http";
 import { OTLPTraceExporter } from "@opentelemetry/exporter-trace-otlp-http";
 import { HttpInstrumentation } from "@opentelemetry/instrumentation-http";
@@ -131,4 +138,50 @@ export function outboxTraceContext(): [string | null, string | null] {
   propagation.inject(propagation.deleteBaggage(context.active()), carrier);
   if (!carrier.traceparent) return [null, null];
   return [carrier.traceparent, carrier.tracestate || null];
+}
+
+type OutboxRow = {
+  delivery_id: string;
+  traceparent: string | null;
+  tracestate: string | null;
+};
+
+export async function publishDelivery(
+  row: OutboxRow,
+  send: (headers?: Record<string, string>) => Promise<unknown>,
+) {
+  if (!telemetry) return send();
+
+  // A relay batch can contain unrelated requests. Never inherit the loop's context.
+  const parent = propagation.extract(ROOT_CONTEXT, {
+    traceparent: row.traceparent ?? undefined,
+    tracestate: row.tracestate ?? undefined,
+  });
+  return trace.getTracer("eventrelay-api").startActiveSpan(
+    "deliveries send",
+    {
+      kind: SpanKind.PRODUCER,
+      attributes: {
+        "messaging.system": "kafka",
+        "messaging.destination.name": "deliveries",
+        "messaging.operation.type": "send",
+      },
+    },
+    parent,
+    async (span) => {
+      try {
+        const [traceparent, tracestate] = outboxTraceContext();
+        return await send(
+          traceparent
+            ? { traceparent, ...(tracestate && { tracestate }) }
+            : undefined,
+        );
+      } catch (error) {
+        span.setStatus({ code: SpanStatusCode.ERROR });
+        throw error;
+      } finally {
+        span.end();
+      }
+    },
+  );
 }

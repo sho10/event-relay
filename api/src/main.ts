@@ -1,4 +1,4 @@
-import { outboxTraceContext, telemetry } from "./telemetry";
+import { outboxTraceContext, publishDelivery, telemetry } from "./telemetry";
 import "reflect-metadata";
 import {
   Module,
@@ -163,13 +163,17 @@ async function relay() {
     try {
       await c.query("BEGIN");
       const r = await c.query(
-        "SELECT * FROM outbox WHERE published_at IS NULL ORDER BY id LIMIT 50 FOR UPDATE SKIP LOCKED",
+        "SELECT id, delivery_id, traceparent, tracestate FROM outbox WHERE published_at IS NULL ORDER BY id LIMIT 50 FOR UPDATE SKIP LOCKED",
       );
       for (const row of r.rows) {
-        await p.send({
-          topic: "deliveries",
-          messages: [{ key: row.delivery_id, value: row.delivery_id }],
-        });
+        await publishDelivery(row, (headers) =>
+          p.send({
+            topic: "deliveries",
+            messages: [
+              { key: row.delivery_id, value: row.delivery_id, headers },
+            ],
+          }),
+        );
         await c.query("UPDATE outbox SET published_at=now() WHERE id=$1", [
           row.id,
         ]);

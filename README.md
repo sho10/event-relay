@@ -195,17 +195,19 @@ WORKER_OTEL_ENABLED=true docker compose --profile observability up -d --build ap
 
 Use the subscription and event requests in [Run](#run) with a fresh event ID.
 After about 15 seconds, select `eventrelay-worker` in Jaeger and open
-`delivery.process`. Each attempt starts its own trace. It contains
+`delivery.process`. Each claimed attempt has its own processing span with
 `delivery.claim`, a `POST` client span when a webhook is sent, and
 `delivery.update_status`. Both database operations have PostgreSQL client
-spans. Empty claims are excluded from traces and metrics. Kafka messages
-carry no trace context, so the API and worker traces are separate.
+spans. Empty claims are excluded from traces and metrics. Kafka-driven claims
+inherit the producer context. Polling starts independent traces, including
+when a poller claims a delivery before the Kafka consumer.
 
 The worker uses the same `OTEL_ENABLED`, OTLP/HTTP endpoint variables and
 `OTEL_TRACES_SAMPLER_ARG` as the API. In Compose, `WORKER_OTEL_ENABLED`
 overrides `OTEL_ENABLED` for the worker only. For a native worker, set
 `OTEL_ENABLED=true` and `OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318`.
-Set the sampling ratio to 0 to keep metrics without traces.
+The ratio applies to root traces. A valid Kafka parent controls sampling
+for its descendants, even when the local root sampling ratio is zero.
 
 The standard client duration histograms use seconds. These PromQL queries
 count HTTP requests by response status and PostgreSQL operations by name.
@@ -233,7 +235,52 @@ and inserts a new row in the same SQL statement that resets the delivery.
 Missing context or disabled API telemetry leaves both columns NULL.
 Only the two tracing fields are stored. Baggage, authentication headers and
 other request metadata are excluded. Keep credentials out of vendor trace
-state. The relay continues to publish only the delivery ID.
+state. The relay extracts each row independently and starts a Kafka producer
+span named `deliveries send`. Its W3C `traceparent` and optional `tracestate`
+are the only propagated headers. The key and payload remain the delivery ID.
+A missing or invalid parent starts a fresh trace at the producer or worker
+when tracing is enabled. With API telemetry disabled the relay sends no trace
+headers. The worker does not forward trace context to webhook destinations.
+
+### Inspect an end-to-end Kafka trace
+
+Use a database with the [outbox migration](#run) installed. Start the stack
+and temporarily run only the Kafka consumer to prevent polling from claiming
+the test delivery. Use a local development environment where pausing retries
+and lease recovery during this check is acceptable.
+
+```sh
+export OTEL_ENABLED=true WORKER_OTEL_ENABLED=true OTEL_TRACES_SAMPLER_ARG=1
+docker compose --profile observability up -d --build --wait api receiver redis otel-collector
+docker compose stop worker
+docker compose build worker
+docker compose run -d --rm --no-deps --name eventrelay-trace-check -e POLL_INTERVAL=0s worker
+```
+
+Once `curl -fsS localhost:3000/health` succeeds, use the subscription and
+event commands in [Run](#run). Omit `eventId` to generate a fresh ID.
+After about 15 seconds, open [Jaeger](http://127.0.0.1:16686), select
+`eventrelay-api`, choose `deliveries send`, and click **Find Traces**.
+Open the trace with both services. Look for the following spans under the
+NestJS event handler, alongside its database calls.
+
+```text
+deliveries send                 eventrelay-api
+└── delivery.process            eventrelay-worker
+    ├── delivery.claim
+    │   └── UPDATE deliveries
+    ├── POST
+    └── delivery.update_status
+        └── UPDATE deliveries
+```
+
+A manual replay starts from the replay request's span. Restore normal
+polling after inspection with the following commands.
+
+```sh
+docker stop eventrelay-trace-check
+docker compose up -d --no-deps worker
+```
 
 ### Delivery processing
 

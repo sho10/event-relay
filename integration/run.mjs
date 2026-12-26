@@ -12,11 +12,20 @@ const config = JSON.parse(
     ...base,
     "-f",
     "compose.yaml",
+    "--profile",
+    "observability",
     "config",
     "--format",
     "json",
   ]),
 );
+// Keep the trace verification stack private to this test project.
+delete config.services.grafana;
+delete config.services.prometheus;
+for (const name of ["jaeger", "otel-collector"]) {
+  delete config.services[name].profiles;
+  delete config.services[name].ports;
+}
 // Compose 2.15 emits null defaults that its own parser rejects.
 for (const service of Object.values(config.services)) {
   for (const key of ["command", "entrypoint"])
@@ -26,19 +35,24 @@ const { api, worker } = config.services;
 delete api.ports;
 api.image = "relay-integration-api";
 api.environment.OTEL_ENABLED = "false";
+const tracing = {
+  OTEL_ENABLED: "true",
+  OTEL_TRACES_SAMPLER_ARG: "1",
+  OTEL_EXPORTER_OTLP_ENDPOINT: "http://otel-collector:4318",
+  OTEL_EXPORTER_OTLP_TRACES_ENDPOINT: "",
+  OTEL_EXPORTER_OTLP_METRICS_ENDPOINT: "",
+};
 config.services.traced = {
   image: api.image,
-  environment: {
-    ...api.environment,
-    OTEL_ENABLED: "true",
-    OTEL_TRACES_SAMPLER_ARG: "1",
-    OTEL_EXPORTER_OTLP_ENDPOINT: "http://localhost:4318",
-    OTEL_EXPORTER_OTLP_TRACES_ENDPOINT: "",
-    OTEL_EXPORTER_OTLP_METRICS_ENDPOINT: "",
-  },
+  environment: { ...api.environment, ...tracing },
 };
 worker.image = "relay-integration-worker";
 worker.environment.POLL_INTERVAL = "0s";
+worker.environment.OTEL_ENABLED = "false";
+config.services["traced-worker"] = {
+  image: worker.image,
+  environment: { ...worker.environment, ...tracing },
+};
 config.services.poller = {
   image: worker.image,
   environment: { ...worker.environment, POLL_INTERVAL: "100ms" },
@@ -49,6 +63,7 @@ config.services.receiver = {
   command: ["sleep", "infinity"],
   volumes: [
     resolve("integration/suite.cjs") + ":/app/suite.cjs:ro",
+    resolve("integration/kafka-trace.cjs") + ":/app/kafka-trace.cjs:ro",
     resolve("integration/outbox.cjs") + ":/app/outbox.cjs:ro",
     resolve("db/migrations/001_outbox_trace_context.sql") +
       ":/app/migration.sql:ro",
@@ -92,9 +107,13 @@ try {
     process.exitCode = 1;
     compose("logs", "--tail", "3", "worker", "poller");
   }
+  // Only one relay and one Kafka consumer may compete for the trace fixtures.
+  compose("stop", "api", "worker", "poller");
+  compose("up", "-d", "--wait", "otel-collector", "traced", "traced-worker");
+  compose("exec", "-T", "receiver", "node", "--test", "kafka-trace.cjs");
   // Keep delivery state stable while checking replay and forced rollbacks.
-  compose("stop", "worker", "poller");
-  compose("up", "-d", "--no-deps", "traced");
+  compose("stop", "traced-worker");
+  compose("up", "-d", "--no-deps", "api");
   compose("exec", "-T", "receiver", "node", "--test", "outbox.cjs");
 } finally {
   compose("down", "-v", "--remove-orphans");

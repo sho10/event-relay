@@ -158,8 +158,9 @@ func main() {
 				}
 				continue
 			}
+			messageCtx := kafkaContext(ctx, message.Headers)
 			for ctx.Err() == nil {
-				if !processDelivery(ctx, db, r, string(message.Value)) {
+				if !processDelivery(messageCtx, db, r, string(message.Value)) {
 					select {
 					case <-ctx.Done():
 						return

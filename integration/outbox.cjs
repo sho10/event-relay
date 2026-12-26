@@ -45,7 +45,7 @@ before(async () => {
   await db.connect();
   for (let i = 0; i < 60; i++) {
     if (
-      await fetch("http://traced:3000/health")
+      await fetch("http://api:3000/health")
         .then((r) => r.ok)
         .catch(() => false)
     )

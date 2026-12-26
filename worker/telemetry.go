@@ -9,12 +9,14 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/segmentio/kafka-go"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetrichttp"
 	"go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp"
 	"go.opentelemetry.io/otel/metric"
+	"go.opentelemetry.io/otel/propagation"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/resource"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
@@ -60,7 +62,7 @@ func startTelemetry(ctx context.Context) func() {
 		return noop
 	}
 	res := resource.NewSchemaless(attribute.String("service.name", serviceName))
-	tp := sdktrace.NewTracerProvider(sdktrace.WithResource(res), sdktrace.WithSampler(sdktrace.TraceIDRatioBased(ratio)), sdktrace.WithBatcher(traces))
+	tp := sdktrace.NewTracerProvider(sdktrace.WithResource(res), sdktrace.WithSampler(sdktrace.ParentBased(sdktrace.TraceIDRatioBased(ratio))), sdktrace.WithBatcher(traces))
 	mp := sdkmetric.NewMeterProvider(sdkmetric.WithResource(res), sdkmetric.WithReader(sdkmetric.NewPeriodicReader(metrics, sdkmetric.WithInterval(5*time.Second))))
 	otel.SetTracerProvider(tp)
 	otel.SetMeterProvider(mp)
@@ -104,4 +106,21 @@ func startWebhook(ctx context.Context) (context.Context, func(int)) {
 		httpDuration.Record(ctx, time.Since(start).Seconds(), metric.WithAttributes(attrs...))
 		span.End()
 	}
+}
+
+// Extract into a fresh carrier for each record. Duplicate parents are ambiguous.
+func kafkaContext(ctx context.Context, headers []kafka.Header) context.Context {
+	carrier := propagation.MapCarrier{}
+	for _, h := range headers {
+		switch h.Key {
+		case "traceparent":
+			if _, exists := carrier[h.Key]; exists {
+				return ctx
+			}
+			carrier[h.Key] = string(h.Value)
+		case "tracestate":
+			carrier[h.Key] = string(h.Value)
+		}
+	}
+	return propagation.TraceContext{}.Extract(ctx, carrier)
 }
