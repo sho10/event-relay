@@ -37,17 +37,20 @@ management dashboard.
 
 ## Run
 
-**Existing databases** need the outbox migration before you start the updated
-API, even with telemetry disabled. New PostgreSQL volumes already include the
-columns in `db/schema.sql`. For an existing Compose volume, run
+**Existing databases** need migration 001 for trace context and 002 for
+outbox age metrics. New PostgreSQL volumes already include both changes
+in `db/schema.sql`. For an existing Compose volume, run
 
 ```sh
 docker compose up -d --wait db
 docker compose exec -T db psql -U relay -d relay -v ON_ERROR_STOP=1 < db/migrations/001_outbox_trace_context.sql
+docker compose exec -T db psql -U relay -d relay -v ON_ERROR_STOP=1 < db/migrations/002_outbox_age.sql
 ```
 
-The migration can run repeatedly. It adds nullable text columns without
-backfilling old rows. Older API versions can continue writing rows.
+Both scripts can run repeatedly. Run 002 outside a transaction for the
+concurrent partial index build. It adds `outbox.created_at`, defaulting to
+the insert statement time. Existing rows have no historical timestamp, so
+their measured age starts when 002 runs. Older publishers remain compatible.
 
 Install Docker with Compose v2. `docker compose up --build` starts the
 single-node Apache Kafka 3.9.0 broker in KRaft mode, waits for its health check,
@@ -223,6 +226,60 @@ webhook URLs, headers, secrets, payloads, SQL, parameters and raw errors.
 Export runs in the background with no Collector startup dependency. Data
 can be lost during outages. On SIGINT or SIGTERM, the worker allows up to
 five seconds for the SDK to flush after its processing goroutines exit.
+
+### Application metrics
+
+Enable the API and worker with `OTEL_ENABLED=true docker compose --profile observability up -d --build`.
+Metrics are independent of trace sampling. After traffic, allow about 15 seconds
+for export and scraping. Query these names in [Prometheus](http://127.0.0.1:9090).
+Counters use cumulative counts. Histogram families expose `_bucket`, `_sum`
+and `_count` series. Series may first appear when an operation occurs.
+
+| Prometheus name | Type and unit | Definition |
+| --- | --- | --- |
+| `eventrelay_events_total` | Counter, submissions | `result="ingested"` for new events or `"duplicate"` for identical resubmissions after commit. Conflicting payloads and rollbacks are excluded. |
+| `eventrelay_kafka_publications_total` | Counter, sends | `result="success"` or `"failure"` for each resolved or rejected Kafka producer send. A database rollback after broker acknowledgement can cause another send. |
+| `eventrelay_outbox_unpublished` | Gauge, rows | Rows awaiting publication, including replays. |
+| `eventrelay_outbox_oldest_age_seconds` | Gauge, seconds | Age of the oldest unpublished outbox row, zero when empty. |
+| `eventrelay_deliveries` | Gauge, rows | Current global backlog by `status` (`pending`, `processing`, `retrying`), including jobs not yet due. |
+| `eventrelay_webhook_attempts_total` | Counter, requests | HTTP calls made, including transport failures, with a committed status update. Redis deferrals are excluded. |
+| `eventrelay_delivery_outcomes_total` | Counter, transitions | `status="delivered"` for successes, `"retrying"` for scheduled retries including Redis deferrals, or `"failed"` for terminal failures. |
+| `eventrelay_delivery_processing_duration_seconds` | Histogram, seconds | Time from claim start through the status update, by resulting `status`. |
+| `eventrelay_delivery_latency_seconds` | Histogram, seconds | Original event creation to committed `delivered` or `failed` outcome, including queue time and retries. Replay retains the original event time. |
+| `eventrelay_redis_rate_limit_checks_total` | Counter, checks | Redis decision by `result` (`allowed`, `limited`, `error`). Errors defer delivery without sending HTTP. |
+
+Worker business metrics require a successful lease-fenced update of one row.
+Empty polls, duplicate messages that cannot claim work, and stale workers
+contribute nothing. A webhook sent before a crash or a lost lease can still
+appear in the HTTP client histogram. Counters reset on restart and are
+best-effort during outages. Metrics contain no per-event identifiers.
+
+Only the API collects global gauges, in one aggregate query every five
+seconds on a separate single-connection pool with a two-second statement
+timeout. Failed reads skip the observation. Use `max` across replicas for
+these gauges. Use `sum` of rates across workers for counters. The worker
+uses its hostname as the instance identifier by default. Set a distinct
+`OTEL_SERVICE_INSTANCE_ID` for each native worker sharing a host.
+
+Example queries show ingestion and duplicate rates, Kafka failures over
+ten minutes, the oldest unpublished age, backlog by status, delivery rates,
+p95 successful delivery latency, and rate-limit deferrals per second.
+
+```promql
+sum by (result) (rate(eventrelay_events_total[5m]))
+
+sum(increase(eventrelay_kafka_publications_total{result="failure"}[10m]))
+
+max(eventrelay_outbox_oldest_age_seconds)
+
+max by (status) (eventrelay_deliveries)
+
+sum by (status) (rate(eventrelay_delivery_outcomes_total[5m]))
+
+histogram_quantile(0.95, sum by (le) (rate(eventrelay_delivery_latency_seconds_bucket{status="delivered"}[5m])))
+
+sum(rate(eventrelay_redis_rate_limit_checks_total{result="limited"}[5m]))
+```
 
 ## Design
 

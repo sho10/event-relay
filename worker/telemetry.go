@@ -61,7 +61,11 @@ func startTelemetry(ctx context.Context) func() {
 		log.Print("Worker metric exporter unavailable")
 		return noop
 	}
-	res := resource.NewSchemaless(attribute.String("service.name", serviceName))
+	instance := os.Getenv("OTEL_SERVICE_INSTANCE_ID")
+	if instance == "" {
+		instance, _ = os.Hostname()
+	}
+	res := resource.NewSchemaless(attribute.String("service.name", serviceName), attribute.String("service.instance.id", instance))
 	tp := sdktrace.NewTracerProvider(sdktrace.WithResource(res), sdktrace.WithSampler(sdktrace.ParentBased(sdktrace.TraceIDRatioBased(ratio))), sdktrace.WithBatcher(traces))
 	mp := sdkmetric.NewMeterProvider(sdkmetric.WithResource(res), sdkmetric.WithReader(sdkmetric.NewPeriodicReader(metrics, sdkmetric.WithInterval(5*time.Second))))
 	otel.SetTracerProvider(tp)

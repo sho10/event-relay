@@ -21,8 +21,7 @@ const config = JSON.parse(
 );
 // Keep the trace verification stack private to this test project.
 delete config.services.grafana;
-delete config.services.prometheus;
-for (const name of ["jaeger", "otel-collector"]) {
+for (const name of ["jaeger", "otel-collector", "prometheus"]) {
   delete config.services[name].profiles;
   delete config.services[name].ports;
 }
@@ -63,6 +62,7 @@ config.services.receiver = {
   command: ["sleep", "infinity"],
   volumes: [
     resolve("integration/suite.cjs") + ":/app/suite.cjs:ro",
+    resolve("integration/metrics.cjs") + ":/app/metrics.cjs:ro",
     resolve("integration/kafka-trace.cjs") + ":/app/kafka-trace.cjs:ro",
     resolve("integration/outbox.cjs") + ":/app/outbox.cjs:ro",
     resolve("db/migrations/001_outbox_trace_context.sql") +
@@ -109,12 +109,32 @@ try {
   }
   // Only one relay and one Kafka consumer may compete for the trace fixtures.
   compose("stop", "api", "worker", "poller");
-  compose("up", "-d", "--wait", "otel-collector", "traced", "traced-worker");
+  compose(
+    "up",
+    "-d",
+    "--wait",
+    "prometheus",
+    "otel-collector",
+    "traced",
+    "traced-worker",
+  );
+  compose("exec", "-T", "receiver", "node", "--test", "metrics.cjs");
   compose("exec", "-T", "receiver", "node", "--test", "kafka-trace.cjs");
   // Keep delivery state stable while checking replay and forced rollbacks.
   compose("stop", "traced-worker");
   compose("up", "-d", "--no-deps", "api");
   compose("exec", "-T", "receiver", "node", "--test", "outbox.cjs");
+  compose("stop", "api", "kafka");
+  compose(
+    "exec",
+    "-T",
+    "-e",
+    "BROKER_OFFLINE=true",
+    "receiver",
+    "node",
+    "--test",
+    "metrics.cjs",
+  );
 } finally {
   compose("down", "-v", "--remove-orphans");
   unlinkSync(file);

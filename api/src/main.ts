@@ -1,5 +1,6 @@
 import { outboxTraceContext, publishDelivery, telemetry } from "./telemetry";
 import "reflect-metadata";
+import { observeBacklogs, publications, submissions } from "./metrics";
 import {
   Module,
   Controller,
@@ -17,6 +18,7 @@ import { Pool } from "pg";
 import { Kafka } from "kafkajs";
 import { randomUUID, randomBytes, timingSafeEqual } from "node:crypto";
 const db = new Pool({ connectionString: process.env.DATABASE_URL });
+const backlogPool = telemetry ? observeBacklogs() : undefined;
 function auth(key: string) {
   const expected = Buffer.from(process.env.API_KEY || "");
   const actual = Buffer.from(key || "");
@@ -114,6 +116,7 @@ class API {
           );
       }
       await c.query("COMMIT");
+      submissions.add(1, { result: r.rowCount ? "ingested" : "duplicate" });
       return { eventId: id, duplicate: !r.rowCount };
     } catch (e) {
       await c.query("ROLLBACK");
@@ -150,6 +153,7 @@ class App {
     await telemetry
       ?.shutdown()
       .catch(() => console.warn("Telemetry flush failed"));
+    await backlogPool?.end();
   }
 }
 async function relay() {
@@ -166,14 +170,20 @@ async function relay() {
         "SELECT id, delivery_id, traceparent, tracestate FROM outbox WHERE published_at IS NULL ORDER BY id LIMIT 50 FOR UPDATE SKIP LOCKED",
       );
       for (const row of r.rows) {
-        await publishDelivery(row, (headers) =>
-          p.send({
-            topic: "deliveries",
-            messages: [
-              { key: row.delivery_id, value: row.delivery_id, headers },
-            ],
-          }),
-        );
+        await publishDelivery(row, async (headers) => {
+          try {
+            await p.send({
+              topic: "deliveries",
+              messages: [
+                { key: row.delivery_id, value: row.delivery_id, headers },
+              ],
+            });
+          } catch (error) {
+            publications.add(1, { result: "failure" });
+            throw error;
+          }
+          publications.add(1, { result: "success" });
+        });
         await c.query("UPDATE outbox SET published_at=now() WHERE id=$1", [
           row.id,
         ]);
