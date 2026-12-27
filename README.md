@@ -138,6 +138,62 @@ in memory and clears them on restart. To stop only these services, run
 docker compose --profile observability stop grafana prometheus otel-collector jaeger
 ```
 
+### Grafana dashboards
+
+Grafana loads four dashboards from `observability/dashboards/` into
+**Dashboards → EventRelay** on startup. To include the API and worker
+metrics, first check the [existing database instructions](#run), then run
+
+```sh
+OTEL_ENABLED=true WORKER_OTEL_ENABLED=true docker compose --profile observability up -d --build
+```
+
+Open [Grafana](http://127.0.0.1:3002) and use `admin` / `admin` for the
+first sign-in. Use the EventRelay menu to switch dashboards without losing
+the selected time range. **Explore traces** opens the existing Jaeger data
+source in Grafana Explore for that interval. Select `eventrelay-api` or
+`eventrelay-worker` to investigate a slow request or delivery.
+
+| Dashboard | What to look for |
+| --- | --- |
+| [System overview](http://127.0.0.1:3002/d/eventrelay-overview/system-overview) | Compare ingestion, attempts and successful deliveries. Check terminal failures, scheduled retries and current backlog by status. |
+| [Delivery performance](http://127.0.0.1:3002/d/eventrelay-delivery/delivery-performance) | Compare p50, p95 and p99 end-to-end, processing and webhook times. Check HTTP response codes and Redis decisions. |
+| [API and database performance](http://127.0.0.1:3002/d/eventrelay-api/api-and-database-performance) | Inspect request rate, 4xx/5xx percentage, response percentiles, PostgreSQL p95 and operation rates by calling service. |
+| [Transactional outbox](http://127.0.0.1:3002/d/eventrelay-outbox/transactional-outbox) | Compare unpublished rows and oldest age with Kafka send successes and failures per second. |
+
+The default view shows one hour and refreshes every 15 seconds. Generate
+traffic using the [Run](#run) examples. Publish several distinct events
+spaced at least one scrape apart. A new counter needs two samples before
+Prometheus can calculate a rate. All rates and percentiles use a rolling
+five-minute window. Rates are calculated per series before summation to
+handle counter resets. Gauges use the maximum across reporting replicas.
+
+Delivery success is the share of terminal outcomes that were delivered.
+Retries are excluded. Observed availability is the share of API responses
+without a 5xx status. An unreachable API can produce no responses, so
+this cannot measure stack uptime. **Collector scrape** shows whether
+Prometheus could scrape the Collector, its only configured target.
+Idle counters can show zero, while missing series, empty histograms and
+percentages without traffic show gaps or **No data**. A status or Redis
+decision appears only after it has been recorded.
+
+For example, these are the queries for delivery success and PostgreSQL p95.
+The JSON files contain every panel query. See [Application metrics](#application-metrics)
+for the counter and gauge definitions.
+
+```promql
+100 * (sum(rate(eventrelay_delivery_outcomes_total{status="delivered"}[5m])) or vector(0))
+  / (sum(rate(eventrelay_delivery_outcomes_total{status=~"delivered|failed"}[5m])) > 0)
+
+histogram_quantile(0.95, sum by (le, exported_job) (
+  rate(db_client_operation_duration_seconds_bucket{exported_job=~"eventrelay-api|eventrelay-worker"}[5m])
+))
+```
+
+The provider in `observability/dashboards.yaml` checks the read-only dashboard
+directory every 30 seconds. Edit the version-controlled JSON files to make
+persistent changes. Grafana keeps its existing named volume across restarts.
+
 ### NestJS API telemetry
 
 Use Node.js 22 and `npm ci` in `api/` for local builds. To enable telemetry

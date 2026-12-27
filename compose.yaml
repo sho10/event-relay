@@ -144,6 +144,8 @@ services:
     ports: ["127.0.0.1:3002:3000"]
     volumes:
       - ./observability/datasources.yaml:/etc/grafana/provisioning/datasources/eventrelay.yaml:ro
+      - ./observability/dashboards.yaml:/etc/grafana/provisioning/dashboards/eventrelay.yaml:ro
+      - ./observability/dashboards:/etc/grafana/eventrelay:ro
       - grafana-data:/var/lib/grafana
     healthcheck:
       <<: *http-health

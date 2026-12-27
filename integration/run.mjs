@@ -19,9 +19,8 @@ const config = JSON.parse(
     "json",
   ]),
 );
-// Keep the trace verification stack private to this test project.
-delete config.services.grafana;
-for (const name of ["jaeger", "otel-collector", "prometheus"]) {
+// Keep the observability stack private to this test project.
+for (const name of ["jaeger", "otel-collector", "prometheus", "grafana"]) {
   delete config.services[name].profiles;
   delete config.services[name].ports;
 }
@@ -62,6 +61,7 @@ config.services.receiver = {
   command: ["sleep", "infinity"],
   volumes: [
     resolve("integration/suite.cjs") + ":/app/suite.cjs:ro",
+    resolve("integration/dashboards.cjs") + ":/app/dashboards.cjs:ro",
     resolve("integration/metrics.cjs") + ":/app/metrics.cjs:ro",
     resolve("integration/kafka-trace.cjs") + ":/app/kafka-trace.cjs:ro",
     resolve("integration/outbox.cjs") + ":/app/outbox.cjs:ro",
@@ -114,6 +114,7 @@ try {
     "-d",
     "--wait",
     "prometheus",
+    "grafana",
     "otel-collector",
     "traced",
     "traced-worker",
@@ -135,6 +136,7 @@ try {
     "--test",
     "metrics.cjs",
   );
+  compose("exec", "-T", "receiver", "node", "--test", "dashboards.cjs");
 } finally {
   compose("down", "-v", "--remove-orphans");
   unlinkSync(file);
