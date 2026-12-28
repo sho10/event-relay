@@ -70,6 +70,36 @@ async function snapshot() {
   }
   return values;
 }
+// Use the panel's actual instant query, including its datasource and grouping.
+async function verifyBacklogPanel(retrying) {
+  async function grafana(path) {
+    const response = await fetch("http://grafana:3000/api/" + path, {
+      headers: {
+        Authorization: "Basic " + Buffer.from("admin:admin").toString("base64"),
+      },
+      signal: AbortSignal.timeout(5000),
+    });
+    assert.ok(response.ok);
+    return response.json();
+  }
+  const { dashboard } = await grafana("dashboards/uid/eventrelay-overview");
+  const panel = dashboard.panels.find(
+    (p) => p.title === "Current delivery backlog",
+  );
+  const query = encodeURIComponent(panel.targets[0].expr);
+  const { data } = await grafana(
+    "datasources/proxy/uid/" +
+      panel.datasource.uid +
+      "/api/v1/query?query=" +
+      query,
+  );
+  const values = Object.fromEntries(
+    data.result.map(({ metric, value }) => [metric.status, Number(value[1])]),
+  );
+  console.log("Grafana backlog", values);
+  assert.deepEqual(values, { pending: 0, processing: 0, retrying });
+}
+
 async function verify(expected) {
   let actual;
   try {
@@ -137,6 +167,7 @@ if (process.env.BROKER_OFFLINE) {
       "deliveries/retrying": (v) => v >= 1,
       "delivery_outcomes_total/retrying": 1,
     });
+    await verifyBacklogPanel(1);
     await until(
       "retry due",
       async () =>
@@ -156,6 +187,9 @@ if (process.env.BROKER_OFFLINE) {
     await state((await publish()).eventId, "delivered");
     assert.equal(responses.length, 0);
     await verify({
+      "deliveries/pending": 0,
+      "deliveries/processing": 0,
+      "deliveries/retrying": 0,
       "events_total/ingested": 3,
       "events_total/duplicate": 1,
       "kafka_publications_total/success": 3,
@@ -172,6 +206,65 @@ if (process.env.BROKER_OFFLINE) {
       "delivery_latency_seconds_count/delivered": 2,
       "delivery_latency_seconds_count/failed": 1,
       "delivery_latency_seconds_sum/delivered": (v) => v >= 2,
+    });
+    await verifyBacklogPanel(0);
+  });
+
+  test("a pre-002 outbox cannot suppress delivery counts or invent an age", async (t) => {
+    const { metrics } = require("@opentelemetry/api");
+    const {
+      MeterProvider,
+      PeriodicExportingMetricReader,
+      InMemoryMetricExporter,
+      AggregationTemporality,
+    } = require("@opentelemetry/sdk-metrics");
+    const reader = new PeriodicExportingMetricReader({
+      exporter: new InMemoryMetricExporter(AggregationTemporality.CUMULATIVE),
+    });
+    const provider = new MeterProvider({ readers: [reader] });
+    metrics.setGlobalMeterProvider(provider);
+    // pg discards a pooled connection on query errors. Use a private schema
+    // so the count-only retry sees the same fixtures on a new connection.
+    const schema = "legacy_" + randomUUID().replaceAll("-", "");
+    await db.query("CREATE SCHEMA " + schema);
+    await db.query("SET search_path TO " + schema);
+    const url = new URL(process.env.DATABASE_URL);
+    url.searchParams.set("options", "-c search_path=" + schema);
+    const pool = require("./dist/metrics").observeBacklogs(url.href);
+    t.after(async () => {
+      await provider.shutdown();
+      metrics.disable();
+      await pool.end();
+    });
+    await db.query(`
+      CREATE TABLE outbox (published_at timestamptz);
+      INSERT INTO outbox VALUES (NULL), (now());
+      CREATE TABLE deliveries (status text);
+      INSERT INTO deliveries VALUES ('pending'),('processing'),('retrying'),('retrying'),('delivered'),('failed');
+    `);
+    async function collect() {
+      const { resourceMetrics, errors } = await reader.collect();
+      assert.deepEqual(errors, []);
+      const points = resourceMetrics.scopeMetrics.flatMap((s) => s.metrics);
+      const values = {};
+      for (const m of points) {
+        for (const p of m.dataPoints)
+          values[p.attributes.status ?? m.descriptor.name] = p.value;
+      }
+      return values;
+    }
+    assert.deepEqual(await collect(), {
+      pending: 1,
+      processing: 1,
+      retrying: 2,
+      "eventrelay.outbox.unpublished": 1,
+    });
+    await db.query("UPDATE deliveries SET status='delivered'");
+    assert.deepEqual(await collect(), {
+      pending: 0,
+      processing: 0,
+      retrying: 0,
+      "eventrelay.outbox.unpublished": 1,
     });
   });
 }

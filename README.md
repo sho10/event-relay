@@ -310,9 +310,16 @@ contribute nothing. A webhook sent before a crash or a lost lease can still
 appear in the HTTP client histogram. Counters reset on restart and are
 best-effort during outages. Metrics contain no per-event identifiers.
 
-Only the API collects global gauges, in one aggregate query every five
-seconds on a separate single-connection pool with a two-second statement
-timeout. Failed reads skip the observation. Use `max` across replicas for
+Only the API collects global gauges. Every five seconds it reads delivery
+and outbox counts independently on a dedicated single-connection pool with
+a two-second statement timeout. Successful reads report all three delivery
+states, including zeros. Failed reads skip the affected observations.
+If `outbox.created_at` is missing, the API still reports the unpublished
+count and delivery states. Apply [migration 002](#run) to restore the age
+gauge. The API retries the age query once a minute until it succeeds.
+Recreating an API container does not migrate an existing PostgreSQL volume.
+
+Use `max` across replicas for
 these gauges. Use `sum` of rates across workers for counters. The worker
 uses its hostname as the instance identifier by default. Set a distinct
 `OTEL_SERVICE_INSTANCE_ID` for each native worker sharing a host.
