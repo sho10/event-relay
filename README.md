@@ -109,15 +109,67 @@ authentication before exposing it to a network.
 
 ## Local observability
 
-The optional `observability` profile leaves the default startup unchanged.
-Start just the monitoring services from the repository root with Docker Compose v2.
+### Architecture
+
+Solid arrows show application work. Dashed arrows show telemetry export,
+scraping and queries. The outbox publisher runs inside the NestJS API.
+The worker can claim a delivery through Kafka or by polling PostgreSQL.
+
+```mermaid
+flowchart LR
+    Client -->|POST /events or replay| API[NestJS API]
+    API -->|Atomic write| DB[(PostgreSQL)]
+    DB -->|Outbox row with W3C context| Relay[API outbox publisher]
+    Relay -->|Delivery ID and trace headers| K[Kafka]
+    K --> W[Go worker]
+    W <-->|Claim, poll and update| DB
+    W <-->|Rate check| R[(Redis)]
+    W -->|Signed HTTP POST| Hook[Webhook receiver]
+    API -.->|OTLP HTTP| C[OpenTelemetry Collector]
+    Relay -.->|OTLP HTTP| C
+    W -.->|OTLP HTTP| C
+    C -.->|OTLP gRPC traces| J[Jaeger]
+    P[Prometheus] -.->|Scrape every 5s| C
+    G[Grafana] -.->|PromQL| P
+    G -.->|Explore traces| J
+```
+
+### Start and verify
+
+For existing PostgreSQL volumes, [apply migrations 001 and 002](#run)
+before rebuilding. Fresh volumes use `db/schema.sql` automatically. Run
+these commands from the repository root to enable both SDKs and all four
+monitoring services for this shell session.
+
+```sh
+export OTEL_ENABLED=true WORKER_OTEL_ENABLED=true OTEL_TRACES_SAMPLER_ARG=1
+docker compose --profile observability up -d --build
+docker compose --profile observability ps
+curl --retry 15 --retry-connrefused --retry-delay 2 -fsS http://127.0.0.1:3000/health
+```
+
+The health check retries while the API starts. A successful response is `{"ok":true}`. Send the [example
+requests](#run) with synthetic data. Check [System overview](http://127.0.0.1:3002/d/eventrelay-overview/system-overview)
+and [follow one event in Jaeger](#inspect-an-end-to-end-kafka-trace).
+
+To return to application-only operation, disable both SDKs and recreate
+the application containers before stopping the monitoring services.
+This preserves the named volumes.
+
+```sh
+export OTEL_ENABLED=false WORKER_OTEL_ENABLED=false
+docker compose up -d --no-deps api worker
+docker compose --profile observability stop grafana prometheus otel-collector jaeger
+```
+
+To start only the monitoring services, run the following commands.
 
 ```sh
 docker compose --profile observability up -d --build --wait otel-collector jaeger prometheus grafana
 docker compose --profile observability ps
 ```
 
-Omit the four service names to start EventRelay alongside them.
+The profile starts infrastructure independently of the SDK enablement flags.
 
 | Service | Local address | Usage |
 | --- | --- | --- |
@@ -176,6 +228,17 @@ Prometheus could scrape the Collector, its only configured target.
 Idle counters can show zero, while missing series, empty histograms and
 percentages without traffic show gaps or **No data**. A status or Redis
 decision appears only after it has been recorded.
+
+**First-occurrence caveat.** A newly created failure series can start at 1.
+Prometheus cannot infer a change from zero before that first scrape. For
+low traffic, System overview can therefore show 100% success even after a
+terminal failure. Check the raw counter below and the delivery status
+before concluding that no failures occurred. The counter is cumulative
+per worker process and can reset on restart.
+
+```promql
+eventrelay_delivery_outcomes_total{status="failed"}
+```
 
 For example, these are the queries for delivery success and PostgreSQL p95.
 The JSON files contain every panel query. See [Application metrics](#application-metrics)
@@ -293,6 +356,9 @@ and `_count` series. Series may first appear when an operation occurs.
 
 | Prometheus name | Type and unit | Definition |
 | --- | --- | --- |
+| `http_server_request_duration_seconds` | Histogram, seconds | Incoming API requests by method and status. Use `_count` for traffic and error rates. |
+| `http_client_request_duration_seconds` | Histogram, seconds | Worker HTTP calls by method and response code when available. Includes transport failures without a response code. |
+| `db_client_operation_duration_seconds` | Histogram, seconds | Instrumented PostgreSQL client operations by service. The worker excludes empty claims. This measures client time rather than database server execution alone. |
 | `eventrelay_events_total` | Counter, submissions | `result="ingested"` for new events or `"duplicate"` for identical resubmissions after commit. Conflicting payloads and rollbacks are excluded. |
 | `eventrelay_kafka_publications_total` | Counter, sends | `result="success"` or `"failure"` for each resolved or rejected Kafka producer send. A database rollback after broker acknowledgement can cause another send. |
 | `eventrelay_outbox_unpublished` | Gauge, rows | Rows awaiting publication, including replays. |
@@ -319,8 +385,7 @@ count and delivery states. Apply [migration 002](#run) to restore the age
 gauge. The API retries the age query once a minute until it succeeds.
 Recreating an API container does not migrate an existing PostgreSQL volume.
 
-Use `max` across replicas for
-these gauges. Use `sum` of rates across workers for counters. The worker
+Use `max` across replicas for these gauges. Use `sum` of rates across workers for counters. The worker
 uses its hostname as the instance identifier by default. Set a distinct
 `OTEL_SERVICE_INSTANCE_ID` for each native worker sharing a host.
 
@@ -371,7 +436,7 @@ and lease recovery during this check is acceptable.
 
 ```sh
 export OTEL_ENABLED=true WORKER_OTEL_ENABLED=true OTEL_TRACES_SAMPLER_ARG=1
-docker compose --profile observability up -d --build --wait api receiver redis otel-collector
+docker compose --profile observability up -d --build api receiver redis otel-collector
 docker compose stop worker
 docker compose build worker
 docker compose run -d --rm --no-deps --name eventrelay-trace-check -e POLL_INTERVAL=0s worker
@@ -385,16 +450,31 @@ Open the trace with both services. Look for the following spans under the
 NestJS event handler, alongside its database calls.
 
 ```text
-deliveries send                 eventrelay-api
-└── delivery.process            eventrelay-worker
-    ├── delivery.claim
-    │   └── UPDATE deliveries
-    ├── POST
-    └── delivery.update_status
-        └── UPDATE deliveries
+POST                                      eventrelay-api
+└── API.publish
+    └── publish
+        ├── pg-pool.connect
+        ├── pg.query:BEGIN relay
+        ├── pg.query:INSERT relay         event
+        ├── pg.query:SELECT relay         subscriptions
+        ├── pg.query:INSERT relay         delivery
+        ├── pg.query:INSERT relay         outbox
+        ├── pg.query:COMMIT relay
+        └── deliveries send               asynchronous Kafka producer
+            └── delivery.process          eventrelay-worker
+                ├── delivery.claim
+                │   └── UPDATE deliveries
+                ├── POST                  webhook client
+                └── delivery.update_status
+                    └── UPDATE deliveries
 ```
 
-A manual replay starts from the replay request's span. Restore normal
+This example has one matching subscription. The annotations identify SQL
+operations by their order in the code. SQL and parameters are excluded from
+the trace. The producer can start after the HTTP response because the outbox
+retains the active handler's span context. The worker does not send trace
+headers to the external webhook. A replay starts under `API.replay` with a new
+outbox row for the same delivery. Restore normal
 polling after inspection with the following commands.
 
 ```sh
@@ -422,30 +502,108 @@ local single-broker setup.
 
 ## Verification
 
-`cd worker && go mod tidy && go test ./...`;
-`cd api && npm ci && npm run build`. These require network access for
-dependencies. Integration smoke test: run the curl examples, check delivered
-status, repeat the same event ID and verify no extra delivery; register failing
-receiver, check retrying then failed; restart worker during delivery and verify
-eventual recovery. No measured benchmarks yet.
+From the repository root, use Node.js 22, Go 1.23 or a compatible newer
+toolchain, and Docker Compose v2. The first run needs network access to
+download dependencies and container images.
 
-To verify Kafka delivery without the polling fallback, keep the other services
-running, stop the normal worker, then start a temporary worker with
-`POLL_INTERVAL=0s` using
-`docker compose run --rm --no-deps -e POLL_INTERVAL=0s worker`. Publish a fresh
-event from another terminal and check that its delivery completes. Inspect
-consumed offsets and assignment with
-`docker compose exec kafka /opt/kafka/bin/kafka-consumer-groups.sh --bootstrap-server localhost:9092 --describe --group relay-workers`.
-Stop the temporary worker with Ctrl+C. Do not use `docker compose down -v` when
-preserving local PostgreSQL data.
+```sh
+(cd worker && go test -count=1 ./...)
+(cd api && npm ci && npm run build)
+npm test
+```
 
-## Limitations / next steps
+The integration suite uses a separate Compose project and private volumes.
+It exercises delivery with both SDKs disabled, verifies the stored W3C
+context and Kafka headers against Jaeger, and runs the provisioned Grafana
+queries against Prometheus. Its temporary dashboards, traces and metrics
+disappear when the suite removes its own containers and volumes. The older
+binding failure described in `integration/findings.md` predates the current
+worker, which passes the delivery ID to its claim query.
+
+### Follow a delivery across dashboards
+
+1. Register an `/ok` subscription and publish an event using [Run](#run).
+   Repeat the same event ID and body. The duplicate counter should increase
+   without a second delivery. System overview counts new events only.
+2. Register `/fail` under a different event type and publish a new event of
+   that type. Leave polling on. Check HTTP 503 responses and processing
+   durations in Delivery performance. Expect five scheduled retries before
+   a sixth failed attempt becomes terminal. The retrying gauge should drain
+   when the delivery becomes terminal.
+3. Set `DELIVERY_ID` to the failed delivery’s `id` from `GET /deliveries`.
+   Replay it with the command below. The API resets attempts,
+   queues another publication and returns the delivery ID. A destination
+   that still returns 503 will retry again. Search for `API.replay` in
+   Jaeger and compare API and database performance with the first request.
+
+   ```sh
+   curl -fsS -X POST "http://127.0.0.1:3000/deliveries/$DELIVERY_ID/replay" \
+     -H 'x-api-key: local-demo-key' -H 'Content-Type: application/json' -d '{}'
+   ```
+
+4. In an isolated environment, stop Kafka after the API has connected.
+   Publish another event and watch Transactional outbox. Unpublished count
+   and oldest age should increase, then drain after the broker returns.
+   Polling can deliver the webhook before publication. A pending delivery
+   and an unpublished outbox row measure different work.
+
+### Shutdown and recovery
+
+For a planned application restart, leave the Collector and its backends
+running until both processes exit. Use normal container stop signals so
+NestJS can shut down its SDK and the worker can finish its shutdown hooks.
+
+```sh
+docker compose stop api worker
+docker compose start api worker
+docker compose --profile observability ps
+```
+
+After startup, send a new event with a fresh ID. Look for a new Jaeger
+trace and check that Prometheus counters advance. Restarting an exporter
+can reset counters. During a broker outage, inspect Kafka offsets and
+assignment with `docker compose exec kafka /opt/kafka/bin/kafka-consumer-groups.sh --bootstrap-server localhost:9092 --describe --group relay-workers`.
+The [Kafka-only check](#inspect-an-end-to-end-kafka-trace) isolates
+notification delivery from database polling. Avoid `docker compose down -v`
+when preserving PostgreSQL, Kafka, Prometheus and Grafana data.
+
+## Observability troubleshooting
+
+| Symptom | Checks |
+| --- | --- |
+| No application series | Confirm `OTEL_ENABLED=true` on the API and worker, check the worker override, then recreate the services with `up -d`. A container restart alone retains the previous environment. |
+| Prometheus has no samples | Check [targets](http://127.0.0.1:9090/targets) and `up{job="otel-collector"}`. Inspect `docker compose --profile observability logs --tail 50 otel-collector api worker`. In containers the OTLP/HTTP base URL is `http://otel-collector:4318`. |
+| Missing backlog or age | Query `max by (status) (eventrelay_deliveries)` directly. Check API database connectivity and the [migration instructions](#run). An empty queue should show three zeros. Unavailable reads can leave missing or stale samples. |
+| Trace ends at the publisher | Check both enablement flags, incoming sampling and the time range. A poller can win the claim and start a separate trace. Use [Kafka-only verification](#inspect-an-end-to-end-kafka-trace) for deterministic parentage. |
+| Grafana shows no rates | Generate distinct events across multiple scrapes. A single new series or an idle histogram may yield no rate or percentile. Check raw counters first. |
+| Export failed during a restart | Bring the Collector back, check its scrape target and publish a fresh event. Look for a new trace. Export is best effort and buffered telemetry can be lost. |
+
+## Known limitations
+
+- Use synthetic payloads. The demo receiver logs webhook bodies and delivery
+  IDs. The exporter filters do not sanitize application logs. W3C
+  `tracestate` is persisted and forwarded, so keep credentials out of it.
+- Metric dimensions use operation, status and result categories. Instance
+  labels can change on container recreation. Avoid per-delivery labels.
+  Sampling controls trace volume. Metric collection and database backlog
+  reads continue when sampling is zero.
+- Polling recovery creates independent traces. The eight polling loops
+  check every 500 ms by default. Empty polls produce no delivery spans,
+  but still query PostgreSQL. Aggregate gauge cost grows with active rows.
+- Jaeger data is in memory. Graceful shutdown attempts a final flush.
+  A hard kill, an unreachable Collector or a full export queue can lose
+  telemetry. Grafana and Prometheus use separate persistent volumes.
+- Availability is inferred from observed HTTP responses. Collector health
+  alone cannot verify application uptime. No performance benchmark or
+  capacity guarantee is implied by the functional tests.
+
+### Application limitations
 
 Local single-tenant API key, static host allowlist and plaintext demo secrets;
 not suitable for public deployment. Production requires tenant-scoped
 authorization, secret encryption, HTTPS, DNS/IP egress controls, durable
 receiver deduplication, Retry-After support, per-attempt audit history,
-retention, outbox cleanup, circuit breakers, monitoring, load tests and CI. This
+retention, outbox cleanup, circuit breakers, load tests and CI. This
 local setup uses a single-node Apache Kafka broker; no separate dead-letter
 topic. Database polling limits throughput; benchmark before changing it. Lease
-recovery can repeat an HTTP call. No ordering guarantee. Run `npm test` from the repository root for the Docker integration suite.
+recovery can repeat an HTTP call. No ordering guarantee.
